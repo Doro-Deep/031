@@ -5,11 +5,9 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.lucene.index.DirectoryReader;
-import org.apache.lucene.index.IndexWriter;
-import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.FSDirectory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -26,11 +24,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 索引维护服务
  * 负责索引的定时优化、清理过期索引、磁盘空间监控等
+ * 
+ * 重要改进：
+ * 1. 添加了分布式锁（单机场景用ReentrantLock）
+ * 2. 耗时操作改为异步执行
+ * 3. 任务状态追踪
  */
 @Slf4j
 @Service
@@ -64,6 +70,33 @@ public class IndexMaintenanceService {
     private double maxSizeGB;
 
     /**
+     * 全局维护锁 - 防止多个管理员同时执行维护操作
+     */
+    private final Lock maintenanceLock = new ReentrantLock(true);
+
+    /**
+     * 优化任务锁
+     */
+    private final Lock optimizeLock = new ReentrantLock(true);
+
+    /**
+     * 清理任务锁
+     */
+    private final Lock cleanupLock = new ReentrantLock(true);
+
+    /**
+     * 任务运行状态标志
+     */
+    private final AtomicBoolean optimizeRunning = new AtomicBoolean(false);
+    private final AtomicBoolean cleanupRunning = new AtomicBoolean(false);
+    private final AtomicBoolean maintenanceRunning = new AtomicBoolean(false);
+
+    /**
+     * 异步任务存储
+     */
+    private final ConcurrentHashMap<String, AsyncTask> asyncTasks = new ConcurrentHashMap<>();
+
+    /**
      * 优化任务历史
      */
     private final List<OptimizationTask> optimizationHistory = new ArrayList<>();
@@ -94,9 +127,18 @@ public class IndexMaintenanceService {
      */
     @Scheduled(cron = "${log.index.optimize-cron:0 0 2 * * ?}")
     public void scheduledOptimize() {
-        log.info("开始定时索引优化任务");
-        optimizeAllShards();
-        log.info("定时索引优化任务完成");
+        if (!optimizeRunning.compareAndSet(false, true)) {
+            log.info("优化任务已在运行中，跳过本次调度");
+            return;
+        }
+
+        try {
+            log.info("开始定时索引优化任务");
+            List<OptimizationTask> results = doOptimizeAllShards();
+            log.info("定时索引优化任务完成，共优化 {} 个分片", results.size());
+        } finally {
+            optimizeRunning.set(false);
+        }
     }
 
     /**
@@ -105,45 +147,66 @@ public class IndexMaintenanceService {
      */
     @Scheduled(cron = "${log.index.cleanup-cron:0 0 3 * * ?}")
     public void scheduledCleanup() {
-        log.info("开始定时索引清理任务");
-        
-        int expiredRemoved = cleanupExpiredIndices();
-        int oversizedRemoved = 0;
-        
-        if (getTotalIndexSizeGB() > maxSizeGB) {
-            oversizedRemoved = cleanupOversizedIndices();
+        if (!cleanupRunning.compareAndSet(false, true)) {
+            log.info("清理任务已在运行中，跳过本次调度");
+            return;
         }
-        
-        log.info("定时索引清理任务完成，共清理 {} 个过期索引，{} 个超容索引", 
-            expiredRemoved, oversizedRemoved);
-    }
 
-    /**
-     * 优化所有索引分片
-     */
-    public List<OptimizationTask> optimizeAllShards() {
-        List<OptimizationTask> results = new ArrayList<>();
-        
-        var shards = luceneIndexManager.getShards();
-        
-        for (Map.Entry<String, LuceneIndexManager.IndexShard> entry : shards.entrySet()) {
-            String path = entry.getKey();
-            LuceneIndexManager.IndexShard shard = entry.getValue();
+        try {
+            log.info("开始定时索引清理任务");
             
-            OptimizationTask task = optimizeShard(path, shard);
-            if (task != null) {
-                results.add(task);
-                optimizationHistory.add(task);
+            int expiredRemoved = doCleanupExpiredIndices();
+            int oversizedRemoved = 0;
+            
+            if (getTotalIndexSizeGB() > maxSizeGB) {
+                oversizedRemoved = doCleanupOversizedIndices();
             }
+            
+            log.info("定时索引清理任务完成，共清理 {} 个过期索引，{} 个超容索引", 
+                expiredRemoved, oversizedRemoved);
+        } finally {
+            cleanupRunning.set(false);
         }
-        
-        return results;
     }
 
     /**
-     * 优化单个索引分片
+     * 同步优化所有索引分片
+     * 用于内部调用，已加锁
      */
-    public OptimizationTask optimizeShard(String path, LuceneIndexManager.IndexShard shard) {
+    private List<OptimizationTask> doOptimizeAllShards() {
+        if (!optimizeLock.tryLock()) {
+            log.warn("无法获取优化锁，任务可能已在运行");
+            return new ArrayList<>();
+        }
+
+        try {
+            List<OptimizationTask> results = new ArrayList<>();
+            
+            var shards = luceneIndexManager.getShards();
+            
+            for (Map.Entry<String, LuceneIndexManager.IndexShard> entry : shards.entrySet()) {
+                String path = entry.getKey();
+                LuceneIndexManager.IndexShard shard = entry.getValue();
+                
+                OptimizationTask task = doOptimizeShard(path, shard);
+                if (task != null) {
+                    results.add(task);
+                    synchronized (optimizationHistory) {
+                        optimizationHistory.add(task);
+                    }
+                }
+            }
+            
+            return results;
+        } finally {
+            optimizeLock.unlock();
+        }
+    }
+
+    /**
+     * 同步优化单个索引分片
+     */
+    private OptimizationTask doOptimizeShard(String path, LuceneIndexManager.IndexShard shard) {
         if (shard == null || shard.getWriter() == null) {
             return null;
         }
@@ -198,140 +261,367 @@ public class IndexMaintenanceService {
     }
 
     /**
-     * 清理过期索引
+     * 异步优化所有索引分片
+     * 供外部API调用，立即返回任务ID
      */
-    public int cleanupExpiredIndices() {
-        int removedCount = 0;
-        LocalDateTime cutoffDate = LocalDateTime.now().minusDays(retentionDays);
+    public String optimizeAllShardsAsync() {
+        String taskId = "opt-" + System.currentTimeMillis();
+        
+        AsyncTask task = AsyncTask.builder()
+            .id(taskId)
+            .type(TaskType.OPTIMIZE)
+            .status(TaskStatus.PENDING)
+            .createTime(LocalDateTime.now())
+            .build();
+        
+        asyncTasks.put(taskId, task);
+        
+        executeOptimizeAsync(taskId);
+        
+        return taskId;
+    }
 
-        log.info("清理过期索引，截止日期: {}", cutoffDate);
+    @Async
+    protected void executeOptimizeAsync(String taskId) {
+        AsyncTask task = asyncTasks.get(taskId);
+        if (task == null) return;
 
-        Path indexPath = Paths.get(indexDirectory);
-        if (!Files.exists(indexPath)) {
-            return 0;
+        if (!optimizeRunning.compareAndSet(false, true)) {
+            task.setStatus(TaskStatus.FAILED);
+            task.setMessage("优化任务已在运行中");
+            log.warn("优化任务 {} 无法执行，已有任务在运行", taskId);
+            return;
         }
 
-        try (var stream = Files.list(indexPath)) {
-            var dirs = stream.filter(Files::isDirectory).toList();
+        try {
+            task.setStatus(TaskStatus.RUNNING);
+            task.setStartTime(LocalDateTime.now());
             
-            for (Path dir : dirs) {
-                if (isShardExpired(dir, cutoffDate)) {
-                    boolean removed = removeIndexShard(dir);
-                    if (removed) {
-                        removedCount++;
-                        
-                        CleanupTask task = CleanupTask.builder()
-                            .shardPath(dir.toString())
-                            .cleanupTime(LocalDateTime.now())
-                            .reason("过期")
-                            .success(true)
-                            .build();
-                        cleanupHistory.add(task);
-                        
-                        log.info("已移除过期索引分片: {}", dir);
-                    }
-                }
-            }
-        } catch (IOException e) {
-            log.error("清理过期索引失败", e);
+            log.info("异步优化任务 {} 开始执行", taskId);
+            
+            List<OptimizationTask> results = doOptimizeAllShards();
+            
+            task.setStatus(TaskStatus.COMPLETED);
+            task.setEndTime(LocalDateTime.now());
+            task.setMessage("优化完成，共 " + results.size() + " 个分片");
+            
+            log.info("异步优化任务 {} 完成", taskId);
+            
+        } catch (Exception e) {
+            task.setStatus(TaskStatus.FAILED);
+            task.setEndTime(LocalDateTime.now());
+            task.setMessage("优化失败: " + e.getMessage());
+            log.error("异步优化任务 {} 失败", taskId, e);
+        } finally {
+            optimizeRunning.set(false);
         }
-
-        return removedCount;
     }
 
     /**
-     * 清理超容索引（按创建时间顺序删除最早的）
+     * 同步清理过期索引
      */
-    public int cleanupOversizedIndices() {
-        int removedCount = 0;
-        double currentSizeGB = getTotalIndexSizeGB();
-
-        if (currentSizeGB <= maxSizeGB) {
-            return 0;
-        }
-
-        log.info("索引总大小 {}GB 超过限制 {}GB，开始清理", currentSizeGB, maxSizeGB);
-
-        Path indexPath = Paths.get(indexDirectory);
-        if (!Files.exists(indexPath)) {
+    private int doCleanupExpiredIndices() {
+        if (!cleanupLock.tryLock()) {
+            log.warn("无法获取清理锁，任务可能已在运行");
             return 0;
         }
 
         try {
-            List<Path> shardDirs = new ArrayList<>();
-            try (var stream = Files.list(indexPath)) {
-                shardDirs = stream.filter(Files::isDirectory)
-                    .sorted((a, b) -> {
-                        try {
-                            BasicFileAttributes attrA = Files.readAttributes(a, BasicFileAttributes.class);
-                            BasicFileAttributes attrB = Files.readAttributes(b, BasicFileAttributes.class);
-                            return attrA.creationTime().compareTo(attrB.creationTime());
-                        } catch (IOException e) {
-                            return 0;
-                        }
-                    })
-                    .toList();
+            int removedCount = 0;
+            LocalDateTime cutoffDate = LocalDateTime.now().minusDays(retentionDays);
+
+            log.info("清理过期索引，截止日期: {}", cutoffDate);
+
+            Path indexPath = Paths.get(indexDirectory);
+            if (!Files.exists(indexPath)) {
+                return 0;
             }
 
-            for (Path dir : shardDirs) {
-                double sizeGB = getDirectorySizeGB(dir.toString());
-                boolean removed = removeIndexShard(dir);
+            try (var stream = Files.list(indexPath)) {
+                var dirs = stream.filter(Files::isDirectory).toList();
                 
-                if (removed) {
-                    removedCount++;
-                    currentSizeGB -= sizeGB;
-                    
-                    CleanupTask task = CleanupTask.builder()
-                        .shardPath(dir.toString())
-                        .cleanupTime(LocalDateTime.now())
-                        .reason("容量超限")
-                        .success(true)
-                        .build();
-                    cleanupHistory.add(task);
-                    
-                    log.info("已移除超容索引分片: {}", dir);
-                    
-                    if (currentSizeGB <= maxSizeGB * 0.9) {
-                        break;
+                for (Path dir : dirs) {
+                    if (isShardExpired(dir, cutoffDate)) {
+                        boolean removed = removeIndexShard(dir);
+                        if (removed) {
+                            removedCount++;
+                            
+                            CleanupTask task = CleanupTask.builder()
+                                .shardPath(dir.toString())
+                                .cleanupTime(LocalDateTime.now())
+                                .reason("过期")
+                                .success(true)
+                                .build();
+                            
+                            synchronized (cleanupHistory) {
+                                cleanupHistory.add(task);
+                            }
+                            
+                            log.info("已移除过期索引分片: {}", dir);
+                        }
                     }
                 }
+            } catch (IOException e) {
+                log.error("清理过期索引失败", e);
             }
 
-        } catch (IOException e) {
-            log.error("清理超容索引失败", e);
+            return removedCount;
+        } finally {
+            cleanupLock.unlock();
         }
-
-        return removedCount;
     }
 
     /**
-     * 手动触发索引维护
+     * 同步清理超容索引
      */
-    public MaintenanceResult runMaintenance() {
-        log.info("开始手动索引维护");
-        
-        LocalDateTime startTime = LocalDateTime.now();
-        
-        List<OptimizationTask> optimizationTasks = optimizeAllShards();
-        int expiredRemoved = cleanupExpiredIndices();
-        int oversizedRemoved = 0;
-        
-        if (getTotalIndexSizeGB() > maxSizeGB) {
-            oversizedRemoved = cleanupOversizedIndices();
+    private int doCleanupOversizedIndices() {
+        if (!cleanupLock.tryLock()) {
+            log.warn("无法获取清理锁，任务可能已在运行");
+            return 0;
         }
+
+        try {
+            int removedCount = 0;
+            double currentSizeGB = getTotalIndexSizeGB();
+
+            if (currentSizeGB <= maxSizeGB) {
+                return 0;
+            }
+
+            log.info("索引总大小 {}GB 超过限制 {}GB，开始清理", currentSizeGB, maxSizeGB);
+
+            Path indexPath = Paths.get(indexDirectory);
+            if (!Files.exists(indexPath)) {
+                return 0;
+            }
+
+            try {
+                List<Path> shardDirs = new ArrayList<>();
+                try (var stream = Files.list(indexPath)) {
+                    shardDirs = stream.filter(Files::isDirectory)
+                        .sorted((a, b) -> {
+                            try {
+                                BasicFileAttributes attrA = Files.readAttributes(a, BasicFileAttributes.class);
+                                BasicFileAttributes attrB = Files.readAttributes(b, BasicFileAttributes.class);
+                                return attrA.creationTime().compareTo(attrB.creationTime());
+                            } catch (IOException e) {
+                                return 0;
+                            }
+                        })
+                        .toList();
+                }
+
+                for (Path dir : shardDirs) {
+                    double sizeGB = getDirectorySizeGB(dir.toString());
+                    boolean removed = removeIndexShard(dir);
+                    
+                    if (removed) {
+                        removedCount++;
+                        currentSizeGB -= sizeGB;
+                        
+                        CleanupTask task = CleanupTask.builder()
+                            .shardPath(dir.toString())
+                            .cleanupTime(LocalDateTime.now())
+                            .reason("容量超限")
+                            .success(true)
+                            .build();
+                        
+                        synchronized (cleanupHistory) {
+                            cleanupHistory.add(task);
+                        }
+                        
+                        log.info("已移除超容索引分片: {}", dir);
+                        
+                        if (currentSizeGB <= maxSizeGB * 0.9) {
+                            break;
+                        }
+                    }
+                }
+
+            } catch (IOException e) {
+                log.error("清理超容索引失败", e);
+            }
+
+            return removedCount;
+        } finally {
+            cleanupLock.unlock();
+        }
+    }
+
+    /**
+     * 异步清理
+     */
+    public String cleanupAsync() {
+        String taskId = "cleanup-" + System.currentTimeMillis();
         
-        LocalDateTime endTime = LocalDateTime.now();
-        
-        log.info("手动索引维护完成");
-        
-        return MaintenanceResult.builder()
-            .startTime(startTime)
-            .endTime(endTime)
-            .optimizationCount(optimizationTasks.size())
-            .expiredRemoved(expiredRemoved)
-            .oversizedRemoved(oversizedRemoved)
-            .totalIndexSizeGB(getTotalIndexSizeGB())
+        AsyncTask task = AsyncTask.builder()
+            .id(taskId)
+            .type(TaskType.CLEANUP)
+            .status(TaskStatus.PENDING)
+            .createTime(LocalDateTime.now())
             .build();
+        
+        asyncTasks.put(taskId, task);
+        
+        executeCleanupAsync(taskId);
+        
+        return taskId;
+    }
+
+    @Async
+    protected void executeCleanupAsync(String taskId) {
+        AsyncTask task = asyncTasks.get(taskId);
+        if (task == null) return;
+
+        if (!cleanupRunning.compareAndSet(false, true)) {
+            task.setStatus(TaskStatus.FAILED);
+            task.setMessage("清理任务已在运行中");
+            log.warn("清理任务 {} 无法执行，已有任务在运行", taskId);
+            return;
+        }
+
+        try {
+            task.setStatus(TaskStatus.RUNNING);
+            task.setStartTime(LocalDateTime.now());
+            
+            log.info("异步清理任务 {} 开始执行", taskId);
+            
+            int expiredRemoved = doCleanupExpiredIndices();
+            int oversizedRemoved = 0;
+            
+            if (getTotalIndexSizeGB() > maxSizeGB) {
+                oversizedRemoved = doCleanupOversizedIndices();
+            }
+            
+            task.setStatus(TaskStatus.COMPLETED);
+            task.setEndTime(LocalDateTime.now());
+            task.setMessage("清理完成，过期: " + expiredRemoved + " 个, 超容: " + oversizedRemoved + " 个");
+            
+            log.info("异步清理任务 {} 完成", taskId);
+            
+        } catch (Exception e) {
+            task.setStatus(TaskStatus.FAILED);
+            task.setEndTime(LocalDateTime.now());
+            task.setMessage("清理失败: " + e.getMessage());
+            log.error("异步清理任务 {} 失败", taskId, e);
+        } finally {
+            cleanupRunning.set(false);
+        }
+    }
+
+    /**
+     * 同步执行完整维护
+     */
+    private MaintenanceResult doRunMaintenance() {
+        if (!maintenanceLock.tryLock()) {
+            log.warn("无法获取维护锁，任务可能已在运行");
+            return null;
+        }
+
+        try {
+            log.info("开始手动索引维护");
+            
+            LocalDateTime startTime = LocalDateTime.now();
+            
+            List<OptimizationTask> optimizationTasks = doOptimizeAllShards();
+            int expiredRemoved = doCleanupExpiredIndices();
+            int oversizedRemoved = 0;
+            
+            if (getTotalIndexSizeGB() > maxSizeGB) {
+                oversizedRemoved = doCleanupOversizedIndices();
+            }
+            
+            LocalDateTime endTime = LocalDateTime.now();
+            
+            log.info("手动索引维护完成");
+            
+            return MaintenanceResult.builder()
+                .startTime(startTime)
+                .endTime(endTime)
+                .optimizationCount(optimizationTasks.size())
+                .expiredRemoved(expiredRemoved)
+                .oversizedRemoved(oversizedRemoved)
+                .totalIndexSizeGB(getTotalIndexSizeGB())
+                .build();
+                
+        } finally {
+            maintenanceLock.unlock();
+        }
+    }
+
+    /**
+     * 异步执行完整维护
+     */
+    public String runMaintenanceAsync() {
+        String taskId = "maintenance-" + System.currentTimeMillis();
+        
+        AsyncTask task = AsyncTask.builder()
+            .id(taskId)
+            .type(TaskType.MAINTENANCE)
+            .status(TaskStatus.PENDING)
+            .createTime(LocalDateTime.now())
+            .build();
+        
+        asyncTasks.put(taskId, task);
+        
+        executeMaintenanceAsync(taskId);
+        
+        return taskId;
+    }
+
+    @Async
+    protected void executeMaintenanceAsync(String taskId) {
+        AsyncTask task = asyncTasks.get(taskId);
+        if (task == null) return;
+
+        if (!maintenanceRunning.compareAndSet(false, true)) {
+            task.setStatus(TaskStatus.FAILED);
+            task.setMessage("维护任务已在运行中");
+            log.warn("维护任务 {} 无法执行，已有任务在运行", taskId);
+            return;
+        }
+
+        try {
+            task.setStatus(TaskStatus.RUNNING);
+            task.setStartTime(LocalDateTime.now());
+            
+            log.info("异步维护任务 {} 开始执行", taskId);
+            
+            MaintenanceResult result = doRunMaintenance();
+            
+            task.setStatus(TaskStatus.COMPLETED);
+            task.setEndTime(LocalDateTime.now());
+            if (result != null) {
+                task.setMessage("维护完成，优化: " + result.getOptimizationCount() + 
+                    " 个, 清理: " + (result.getExpiredRemoved() + result.getOversizedRemoved()) + " 个");
+            } else {
+                task.setMessage("维护完成");
+            }
+            
+            log.info("异步维护任务 {} 完成", taskId);
+            
+        } catch (Exception e) {
+            task.setStatus(TaskStatus.FAILED);
+            task.setEndTime(LocalDateTime.now());
+            task.setMessage("维护失败: " + e.getMessage());
+            log.error("异步维护任务 {} 失败", taskId, e);
+        } finally {
+            maintenanceRunning.set(false);
+        }
+    }
+
+    /**
+     * 获取异步任务状态
+     */
+    public AsyncTask getAsyncTaskStatus(String taskId) {
+        return asyncTasks.get(taskId);
+    }
+
+    /**
+     * 获取所有异步任务
+     */
+    public List<AsyncTask> getAllAsyncTasks() {
+        return new ArrayList<>(asyncTasks.values());
     }
 
     /**
@@ -463,14 +753,18 @@ public class IndexMaintenanceService {
      * 获取优化历史
      */
     public List<OptimizationTask> getOptimizationHistory() {
-        return new ArrayList<>(optimizationHistory);
+        synchronized (optimizationHistory) {
+            return new ArrayList<>(optimizationHistory);
+        }
     }
 
     /**
      * 获取清理历史
      */
     public List<CleanupTask> getCleanupHistory() {
-        return new ArrayList<>(cleanupHistory);
+        synchronized (cleanupHistory) {
+            return new ArrayList<>(cleanupHistory);
+        }
     }
 
     /**
@@ -508,7 +802,63 @@ public class IndexMaintenanceService {
             .shardCount(luceneIndexManager.getShards().size())
             .optimizationHistoryCount(optimizationHistory.size())
             .cleanupHistoryCount(cleanupHistory.size())
+            .optimizeRunning(optimizeRunning.get())
+            .cleanupRunning(cleanupRunning.get())
+            .maintenanceRunning(maintenanceRunning.get())
             .build();
+    }
+
+    /**
+     * 同步API（向后兼容）
+     */
+    public List<OptimizationTask> optimizeAllShards() {
+        return doOptimizeAllShards();
+    }
+
+    public int cleanupExpiredIndices() {
+        return doCleanupExpiredIndices();
+    }
+
+    public int cleanupOversizedIndices() {
+        return doCleanupOversizedIndices();
+    }
+
+    public MaintenanceResult runMaintenance() {
+        return doRunMaintenance();
+    }
+
+    /**
+     * 任务类型
+     */
+    public enum TaskType {
+        OPTIMIZE,
+        CLEANUP,
+        MAINTENANCE
+    }
+
+    /**
+     * 任务状态
+     */
+    public enum TaskStatus {
+        PENDING,
+        RUNNING,
+        COMPLETED,
+        FAILED
+    }
+
+    /**
+     * 异步任务
+     */
+    @Data
+    @Builder
+    public static class AsyncTask {
+        private String id;
+        private TaskType type;
+        private TaskStatus status;
+        private LocalDateTime createTime;
+        private LocalDateTime startTime;
+        private LocalDateTime endTime;
+        private String message;
     }
 
     /**
@@ -580,5 +930,8 @@ public class IndexMaintenanceService {
         private int shardCount;
         private int optimizationHistoryCount;
         private int cleanupHistoryCount;
+        private boolean optimizeRunning;
+        private boolean cleanupRunning;
+        private boolean maintenanceRunning;
     }
 }

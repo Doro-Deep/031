@@ -1,18 +1,13 @@
 package com.logsearch.index;
 
 import lombok.extern.slf4j.Slf4j;
-import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.CharArraySet;
 import org.apache.lucene.analysis.TokenStream;
-import org.apache.lucene.analysis.Tokenizer;
-import org.apache.lucene.analysis.core.LowerCaseFilter;
 import org.apache.lucene.analysis.core.StopFilter;
 import org.apache.lucene.analysis.en.EnglishPossessiveFilter;
 import org.apache.lucene.analysis.en.PorterStemFilter;
-import org.apache.lucene.analysis.miscellaneous.ASCIIFoldingFilter;
-import org.apache.lucene.analysis.standard.StandardTokenizer;
-import org.apache.lucene.analysis.util.CharArraySet;
 import org.springframework.stereotype.Component;
-import org.wltea.analyzer.lucene.IKTokenizer;
+import org.wltea.analyzer.lucene.IKAnalyzer;
 
 import java.util.Arrays;
 import java.util.List;
@@ -24,7 +19,7 @@ import java.util.List;
  */
 @Slf4j
 @Component
-public class ChineseAnalyzer extends Analyzer {
+public class ChineseAnalyzer extends IKAnalyzer {
 
     /**
      * 中文停用词
@@ -58,24 +53,19 @@ public class ChineseAnalyzer extends Analyzer {
     private final CharArraySet stopWords;
 
     /**
-     * 是否启用IK分词器
-     */
-    private boolean useIKAnalyzer;
-
-    /**
      * 是否启用词干提取
      */
     private boolean enableStemming;
 
     public ChineseAnalyzer() {
+        super(true);
         this.stopWords = buildStopWords();
-        this.useIKAnalyzer = true;
         this.enableStemming = true;
     }
 
-    public ChineseAnalyzer(boolean useIKAnalyzer, boolean enableStemming) {
+    public ChineseAnalyzer(boolean useSmart, boolean enableStemming) {
+        super(useSmart);
         this.stopWords = buildStopWords();
-        this.useIKAnalyzer = useIKAnalyzer;
         this.enableStemming = enableStemming;
     }
 
@@ -90,31 +80,19 @@ public class ChineseAnalyzer extends Analyzer {
     }
 
     @Override
-    protected TokenStreamComponents createComponents(String fieldName) {
-        Tokenizer tokenizer;
-        TokenStream tokenStream;
-
-        if (useIKAnalyzer) {
-            tokenizer = new IKTokenizer(true);
-            tokenStream = tokenizer;
-        } else {
-            tokenizer = new StandardTokenizer();
-            tokenStream = new LowerCaseFilter(tokenizer);
-            tokenStream = new ASCIIFoldingFilter(tokenStream);
-        }
-
+    protected TokenStream normalize(String fieldName, TokenStream in) {
+        TokenStream result = in;
+        
         if (!isKeywordField(fieldName)) {
-            tokenStream = new StopFilter(tokenStream, stopWords);
+            result = new StopFilter(result, stopWords);
             
-            if (enableStemming && useIKAnalyzer) {
-                tokenStream = new EnglishPossessiveFilter(tokenStream);
-                tokenStream = new PorterStemFilter(tokenStream);
-            } else if (enableStemming) {
-                tokenStream = new PorterStemFilter(tokenStream);
+            if (enableStemming) {
+                result = new EnglishPossessiveFilter(result);
+                result = new PorterStemFilter(result);
             }
         }
-
-        return new TokenStreamComponents(tokenizer, tokenStream);
+        
+        return result;
     }
 
     /**
@@ -166,14 +144,6 @@ public class ChineseAnalyzer extends Analyzer {
                 stopWords.remove(word);
             }
         }
-    }
-
-    public boolean isUseIKAnalyzer() {
-        return useIKAnalyzer;
-    }
-
-    public void setUseIKAnalyzer(boolean useIKAnalyzer) {
-        this.useIKAnalyzer = useIKAnalyzer;
     }
 
     public boolean isEnableStemming() {

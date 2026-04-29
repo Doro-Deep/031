@@ -102,7 +102,7 @@ public class SearchService {
                 if (sort == Sort.RELEVANCE) {
                     topDocs = searcher.search(query, searchLimit);
                 } else {
-                    topDocs = searcher.search(query, searchLimit, sort, true, true);
+                    topDocs = searcher.search(query, searchLimit, sort, true);
                 }
                 
                 shardTopDocs.put(entry.getKey(), topDocs);
@@ -311,7 +311,7 @@ public class SearchService {
     private Highlighter createHighlighter(Query query, SearchRequest request) {
         try {
             QueryScorer scorer = new QueryScorer(query);
-            Formatter formatter = new SimpleHTMLFormatter(
+            org.apache.lucene.search.highlight.Formatter formatter = new SimpleHTMLFormatter(
                 request.getHighlightPreTag() != null ? request.getHighlightPreTag() : "<em>",
                 request.getHighlightPostTag() != null ? request.getHighlightPostTag() : "</em>"
             );

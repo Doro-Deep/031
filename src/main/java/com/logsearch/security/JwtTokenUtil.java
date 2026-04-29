@@ -67,11 +67,11 @@ public class JwtTokenUtil {
         Date expiration = new Date(now.getTime() + expirationMs);
 
         return Jwts.builder()
-            .claims(claims)
-            .subject(username)
-            .issuedAt(now)
-            .expiration(expiration)
-            .issuer(issuer)
+            .setClaims(claims)
+            .setSubject(username)
+            .setIssuedAt(now)
+            .setExpiration(expiration)
+            .setIssuer(issuer)
             .signWith(getSigningKey())
             .compact();
     }
@@ -92,7 +92,7 @@ public class JwtTokenUtil {
      * @return 用户名
      */
     public String getUsernameFromToken(String token) {
-        return getClaimFromToken(token, claims -> claims.getSubject());
+        return getClaimFromToken(token, Claims::getSubject);
     }
 
     /**
@@ -131,11 +131,11 @@ public class JwtTokenUtil {
      */
     private Claims getAllClaimsFromToken(String token) {
         try {
-            return Jwts.parser()
-                .verifyWith(getSigningKey())
+            return Jwts.parserBuilder()
+                .setSigningKey(getSigningKey())
                 .build()
-                .parseSignedClaims(token)
-                .getPayload();
+                .parseClaimsJws(token)
+                .getBody();
         } catch (ExpiredJwtException e) {
             log.warn("Token已过期: {}", e.getMessage());
             return e.getClaims();

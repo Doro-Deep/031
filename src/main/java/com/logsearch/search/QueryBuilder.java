@@ -5,6 +5,7 @@ import com.logsearch.model.LogLevel;
 import com.logsearch.model.SearchRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.lucene.document.IntPoint;
+import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.queryparser.classic.MultiFieldQueryParser;
 import org.apache.lucene.queryparser.classic.ParseException;
