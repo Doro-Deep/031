@@ -1,0 +1,79 @@
+# 高性能日志实时检索与分析系统配置文件
+
+server:
+  port: 8080
+  servlet:
+    context-path: /
+
+spring:
+  application:
+    name: log-analysis-system
+  
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: GMT+8
+    serialization:
+      write-dates-as-timestamps: false
+  
+  task:
+    scheduling:
+      pool:
+        size: 4
+
+# 日志队列配置
+log:
+  queue:
+    capacity: 100000
+    batch-size: 1000
+    batch-timeout-ms: 500
+    thread-count: 4
+
+  # 索引配置
+  index:
+    directory: ./data/index
+    shard-strategy: daily
+    commit-interval-ms: 5000
+    buffer-size-mb: 128
+    auto-commit-interval-ms: 10000
+    thread-count: 2
+    
+    # 优化配置
+    optimize-cron: "0 0 2 * * ?"
+    optimize-segment-threshold: 10
+    
+    # 清理配置
+    cleanup-cron: "0 0 3 * * ?"
+    retention-days: 30
+    max-size-gb: 100
+
+  # 搜索配置
+  search:
+    max-results: 10000
+    default-page-size: 20
+
+  # 导出配置
+  export:
+    directory: ./data/exports
+    max-records: 100000
+
+  # 接入配置
+  ingestion:
+    parse-enabled: true
+    default-application: default
+    default-module: default
+
+# JWT配置
+jwt:
+  secret: log-search-system-jwt-secret-key-must-be-at-least-256-bits-long-for-security
+  expiration-ms: 86400000
+  issuer: log-analysis-system
+
+# 日志级别配置
+logging:
+  level:
+    root: INFO
+    com.logsearch: DEBUG
+    org.apache.lucene: WARN
+  
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
